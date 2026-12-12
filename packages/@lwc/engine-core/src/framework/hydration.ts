@@ -23,6 +23,7 @@ import {
     ArrayFrom,
     ArrayFilter,
     ArrayMap,
+    hasOwnProperty,
 } from '@lwc/shared';
 
 import {
@@ -77,6 +78,7 @@ import type {
     VElementData,
     VStaticPartData,
     VStaticPartText,
+    VStaticPart,
 } from './vnodes';
 import type { VM } from './vm';
 import type { RendererAPI } from './renderer';
@@ -747,49 +749,157 @@ function validateStyleAttr(
     return nodesAreCompatible;
 }
 
+const enum StaticValidationNodeType {
+    Element = 1,
+    Text = 3,
+    Comment = 8,
+}
+
+function isDynamicStaticPartAttribute(part: VStaticPart | undefined, attrName: string): boolean {
+    if (isUndefined(part) || !isVStaticPartElement(part)) {
+        return false;
+    }
+
+    const { data } = part;
+    return (
+        (attrName === 'class' && hasOwnProperty.call(data, 'className')) ||
+        (attrName === 'style' && hasOwnProperty.call(data, 'style')) ||
+        (!isUndefined(data.attrs) && hasOwnProperty.call(data.attrs, attrName))
+    );
+}
+
+function validateStaticElementAttrs(
+    clientElement: Element,
+    serverElement: Element,
+    part: VStaticPart | undefined,
+    renderer: RendererAPI
+): boolean {
+    const { getProperty, getAttribute } = renderer;
+    const clientAttrsNames: string[] = getProperty(clientElement, 'getAttributeNames').call(
+        clientElement
+    );
+    let isCompatible = true;
+
+    for (const attrName of clientAttrsNames) {
+        if (isDynamicStaticPartAttribute(part, attrName)) {
+            continue;
+        }
+        const clientAttributeValue = getAttribute(clientElement, attrName);
+        const serverAttributeValue = getAttribute(serverElement, attrName);
+        if (clientAttributeValue !== serverAttributeValue) {
+            if (process.env.NODE_ENV !== 'production') {
+                queueHydrationError(
+                    'attribute',
+                    prettyPrintAttribute(attrName, serverAttributeValue),
+                    prettyPrintAttribute(attrName, clientAttributeValue)
+                );
+            }
+            isCompatible = false;
+        }
+    }
+
+    return isCompatible;
+}
+
 function areStaticElementsCompatible(
     clientElement: Element,
     serverElement: Element,
     vnode: VStatic,
     renderer: RendererAPI
 ) {
-    const { getProperty, getAttribute } = renderer;
-    const { parts } = vnode;
-    let isCompatibleElements = true;
+    const { getProperty, getFirstChild, nextSibling } = renderer;
 
-    if (getProperty(clientElement, 'tagName') !== getProperty(serverElement, 'tagName')) {
-        if (process.env.NODE_ENV !== 'production') {
-            queueHydrationError('node', serverElement);
+    // Fully static fragments are the common case, and native DOM comparison can validate them
+    // without walking the tree in JavaScript. If this returns false (or is unavailable), fall back
+    // to the detailed validation below so that recoverable text/comment mismatches can be patched
+    // and useful warnings can be reported in dev mode.
+    if (isUndefined(vnode.parts)) {
+        const isEqualNode = getProperty(clientElement, 'isEqualNode');
+        if (typeof isEqualNode === 'function' && isEqualNode.call(clientElement, serverElement)) {
+            return true;
         }
-        return false;
     }
 
-    const clientAttrsNames: string[] = getProperty(clientElement, 'getAttributeNames').call(
-        clientElement
-    );
+    const parts = new Map<number, VStaticPart>();
+    if (!isUndefined(vnode.parts)) {
+        for (const part of vnode.parts) {
+            parts.set(part.partId, part);
+        }
+    }
 
-    clientAttrsNames.forEach((attrName) => {
-        const clientAttributeValue = getAttribute(clientElement, attrName);
-        const serverAttributeValue = getAttribute(serverElement, attrName);
-        if (clientAttributeValue !== serverAttributeValue) {
-            // Check if the root element attributes have expressions, if it does then we need to delegate hydration
-            // validation to haveCompatibleStaticParts.
-            // Note if there are no parts then it is a fully static fragment.
-            // partId === 0 will always refer to the root element, this is guaranteed by the compiler.
-            if (parts?.[0].partId !== 0) {
+    // Static part IDs are assigned using the same depth-first pre-order traversal used here.
+    let partId = -1;
+
+    function validateNode(clientNode: Node, serverNode: Node): boolean {
+        partId++;
+        const part = parts.get(partId);
+        const clientNodeType = getProperty(clientNode, 'nodeType');
+        const serverNodeType = getProperty(serverNode, 'nodeType');
+
+        if (clientNodeType !== serverNodeType) {
+            if (process.env.NODE_ENV !== 'production') {
+                queueHydrationError('node', serverNode, clientNode);
+            }
+            return false;
+        }
+
+        if (clientNodeType === StaticValidationNodeType.Element) {
+            const clientElement = clientNode as Element;
+            const serverElement = serverNode as Element;
+            if (getProperty(clientElement, 'tagName') !== getProperty(serverElement, 'tagName')) {
                 if (process.env.NODE_ENV !== 'production') {
-                    queueHydrationError(
-                        'attribute',
-                        prettyPrintAttribute(attrName, serverAttributeValue),
-                        prettyPrintAttribute(attrName, clientAttributeValue)
-                    );
+                    queueHydrationError('node', serverElement, clientElement);
                 }
-                isCompatibleElements = false;
+                return false;
+            }
+            if (!validateStaticElementAttrs(clientElement, serverElement, part, renderer)) {
+                return false;
+            }
+        } else if (clientNodeType === StaticValidationNodeType.Text) {
+            // Dynamic text placeholders are validated in haveCompatibleStaticParts. Static text
+            // can be corrected in place, just as it is for non-static-optimized nodes.
+            const isDynamicText = !isUndefined(part) && !isVStaticPartElement(part);
+            if (!isDynamicText) {
+                const clientValue = getProperty(clientNode, 'nodeValue');
+                const serverValue = getProperty(serverNode, 'nodeValue');
+                if (clientValue !== serverValue) {
+                    if (process.env.NODE_ENV !== 'production') {
+                        queueHydrationError('text content', serverValue, clientValue);
+                    }
+                    renderer.setText(serverNode, clientValue);
+                }
+            }
+        } else if (clientNodeType === StaticValidationNodeType.Comment) {
+            const clientValue = getProperty(clientNode, 'nodeValue');
+            const serverValue = getProperty(serverNode, 'nodeValue');
+            if (clientValue !== serverValue) {
+                if (process.env.NODE_ENV !== 'production') {
+                    queueHydrationError('comment', serverValue, clientValue);
+                }
             }
         }
-    });
 
-    return isCompatibleElements;
+        let clientChild = getFirstChild(clientNode);
+        let serverChild = getFirstChild(serverNode);
+        while (!isNull(clientChild) && !isNull(serverChild)) {
+            if (!validateNode(clientChild, serverChild)) {
+                return false;
+            }
+            clientChild = nextSibling(clientChild);
+            serverChild = nextSibling(serverChild);
+        }
+
+        if (!isNull(clientChild) || !isNull(serverChild)) {
+            if (process.env.NODE_ENV !== 'production') {
+                queueHydrationError('child node', serverChild, clientChild);
+            }
+            return false;
+        }
+
+        return true;
+    }
+
+    return validateNode(clientElement, serverElement);
 }
 
 function haveCompatibleStaticParts(vnode: VStatic, renderer: RendererAPI) {

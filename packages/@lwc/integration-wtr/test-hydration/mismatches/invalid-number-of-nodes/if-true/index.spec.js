@@ -31,6 +31,7 @@ export default {
             expectConsoleCallsDev(consoleCalls, {
                 error: [],
                 warn: [
+                    'Hydration text content mismatch on: <li> - rendered on server: blue - expected on client: green',
                     'Hydration child node mismatch on: <ul> - rendered on server: <li>,<li>,<li> - expected on client: <li>,,<li>',
                     'Hydration completed with errors.',
                 ],
